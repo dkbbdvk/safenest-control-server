@@ -290,6 +290,8 @@ class SafeNestServerTests(unittest.IsolatedAsyncioTestCase):
                 "block_adult_categories": True,
                 "uninstall_protection": True,
                 "hard_lock_enabled": True,
+                "break_interval_minutes": 30,
+                "bedtime_warning_enabled": True,
             },
             token=parent_token,
         )
@@ -300,6 +302,8 @@ class SafeNestServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("com.dts.freefireth", c_pol["policy"]["blocked_packages"])
         self.assertEqual(c_pol["policy"]["app_limits"]["com.google.android.youtube"], 30)
         self.assertTrue(c_pol["policy"]["hard_lock_enabled"])
+        self.assertEqual(c_pol["policy"]["break_interval_minutes"], 30)
+        self.assertTrue(c_pol["policy"]["bedtime_warning_enabled"])
 
         # 8. Parent sends LOCK_NOW & GRANT_BONUS commands
         status, lock_res = await self._http_async(

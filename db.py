@@ -151,6 +151,8 @@ class SafeNestDB:
                 geofence_lat REAL NOT NULL DEFAULT 0,
                 geofence_lng REAL NOT NULL DEFAULT 0,
                 geofence_radius_m INTEGER NOT NULL DEFAULT 300,
+                break_interval_minutes INTEGER NOT NULL DEFAULT 0,
+                bedtime_warning_enabled INTEGER NOT NULL DEFAULT 1,
                 updated_at INTEGER NOT NULL
             );
 
@@ -244,6 +246,8 @@ class SafeNestDB:
             "ALTER TABLE policies ADD COLUMN geofence_lat REAL NOT NULL DEFAULT 0",
             "ALTER TABLE policies ADD COLUMN geofence_lng REAL NOT NULL DEFAULT 0",
             "ALTER TABLE policies ADD COLUMN geofence_radius_m INTEGER NOT NULL DEFAULT 300",
+            "ALTER TABLE policies ADD COLUMN break_interval_minutes INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE policies ADD COLUMN bedtime_warning_enabled INTEGER NOT NULL DEFAULT 1",
         ):
             try:
                 self.conn.execute(alter_sql)
@@ -646,6 +650,8 @@ class SafeNestDB:
             "geofence_lat": float(row["geofence_lat"] or 0.0),
             "geofence_lng": float(row["geofence_lng"] or 0.0),
             "geofence_radius_m": int(row["geofence_radius_m"] or 300),
+            "break_interval_minutes": int(row["break_interval_minutes"] or 0),
+            "bedtime_warning_enabled": bool(row["bedtime_warning_enabled"]),
             "updated_at": row["updated_at"],
         }
         if include_pin_verifier:
@@ -727,6 +733,8 @@ class SafeNestDB:
         geofence_lat = float(updates.get("geofence_lat", existing["geofence_lat"]) or 0.0)
         geofence_lng = float(updates.get("geofence_lng", existing["geofence_lng"]) or 0.0)
         geofence_radius_m = max(100, min(50000, int(updates.get("geofence_radius_m", existing["geofence_radius_m"]) or 300)))
+        break_interval_minutes = max(0, min(180, int(updates.get("break_interval_minutes", existing["break_interval_minutes"]) or 0)))
+        bedtime_warning_enabled = 1 if updates.get("bedtime_warning_enabled", existing["bedtime_warning_enabled"]) else 0
         ts = now_ms()
 
         with self.conn:
@@ -755,6 +763,8 @@ class SafeNestDB:
                     geofence_lat = ?,
                     geofence_lng = ?,
                     geofence_radius_m = ?,
+                    break_interval_minutes = ?,
+                    bedtime_warning_enabled = ?,
                     updated_at = ?
                 WHERE child_id = ?
                 """,
@@ -781,6 +791,8 @@ class SafeNestDB:
                     geofence_lat,
                     geofence_lng,
                     geofence_radius_m,
+                    break_interval_minutes,
+                    bedtime_warning_enabled,
                     ts,
                     child_id,
                 ),

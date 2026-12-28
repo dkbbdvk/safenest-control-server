@@ -483,7 +483,7 @@ class SafeNestServer:
             return 200, {"ok": True}, "application/json; charset=utf-8"
 
         if method == "GET" and path == "/health":
-            return 200, {"ok": True, "service": "SafeNest", "version": "1.2.0", "time_ms": now_ms()}, "application/json; charset=utf-8"
+            return 200, {"ok": True, "service": "SafeNest", "version": "1.3.0", "time_ms": now_ms()}, "application/json; charset=utf-8"
 
         if method == "GET" and path == "/":
             return 200, self._render_status_html(), "text/html; charset=utf-8"
