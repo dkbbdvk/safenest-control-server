@@ -422,6 +422,45 @@ class SafeNestServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertTrue(hb["ok"])
 
+        # Rename child + Focus Mode + Remote Unpair revokes restore
+        status, ren = await self._http_async(
+            "POST",
+            "/api/parent/child/child_a/rename",
+            {"name": "Study Tablet"},
+            token="tok_parent_custom_1",
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(ren["child"]["name"], "Study Tablet")
+
+        status, foc = await self._http_async(
+            "POST",
+            "/api/parent/child/child_a/command",
+            {"command_type": "FOCUS_MODE", "payload": {"minutes": 45, "allowed_packages": ["com.android.calculator2"]}},
+            token="tok_parent_custom_1",
+        )
+        self.assertEqual(status, 200)
+        self.assertGreater(foc["policy"]["focus_until"], 0)
+
+        status, unp = await self._http_async(
+            "POST",
+            "/api/parent/child/child_a/command",
+            {"command_type": "UNPAIR_NOW", "payload": {}},
+            token="tok_parent_custom_1",
+        )
+        self.assertEqual(status, 200)
+
+        status, rev_res = await self._http_async(
+            "POST",
+            "/api/child/restore",
+            {
+                "child_id": "child_a",
+                "child_token": "tok_child_a_secret",
+                "family_id": "fam_custom01",
+            },
+        )
+        self.assertEqual(status, 410)
+        self.assertTrue(rev_res["unpaired"])
+
     async def test_pbkdf2_rfc_vectors_and_pin_rotation(self) -> None:
         self.assertEqual(
             _pbkdf2_sha256(b"password", b"salt", 1, 32).hex(),

@@ -278,6 +278,7 @@ class SafeNestServer:
             404: "Not Found",
             405: "Method Not Allowed",
             409: "Conflict",
+            410: "Gone",
             413: "Payload Too Large",
             500: "Internal Server Error",
         }
@@ -482,7 +483,7 @@ class SafeNestServer:
             return 200, {"ok": True}, "application/json; charset=utf-8"
 
         if method == "GET" and path == "/health":
-            return 200, {"ok": True, "service": "SafeNest", "version": "1.1.0", "time_ms": now_ms()}, "application/json; charset=utf-8"
+            return 200, {"ok": True, "service": "SafeNest", "version": "1.2.0", "time_ms": now_ms()}, "application/json; charset=utf-8"
 
         if method == "GET" and path == "/":
             return 200, self._render_status_html(), "text/html; charset=utf-8"
@@ -558,6 +559,8 @@ class SafeNestServer:
             android_ver = str(body.get("android_version", "")).strip()
             if not cid or not ctoken or not fid:
                 return 400, {"error": "Missing restore child fields"}, "application/json; charset=utf-8"
+            if self.db.is_child_revoked(cid):
+                return 410, {"ok": False, "unpaired": True, "error": "Device unpaired by parent"}, "application/json; charset=utf-8"
             restored = self.db.restore_child(cid, ctoken, fid, dev_name, model, android_ver)
             if not restored:
                 return 404, {"error": "Family not yet restored on server"}, "application/json; charset=utf-8"
@@ -678,8 +681,18 @@ class SafeNestServer:
                 }, "application/json; charset=utf-8"
 
             if method == "DELETE" and sub == "":
-                self.db.delete_child(child_id)
+                await self.push_to_child(child_id, {"type": "COMMAND", "command": {"id": "", "command_type": "UNPAIR_NOW", "payload": {}}})
+                self.db.delete_child(child_id, revoke=True)
+                await self.push_to_parents(fid, {"type": "CHILD_REMOVED", "child_id": child_id})
                 return 200, {"ok": True}, "application/json; charset=utf-8"
+
+            if method == "POST" and sub == "rename":
+                new_name = str(body.get("name", "")).strip()
+                updated = self.db.rename_child(child_id, new_name)
+                if not updated:
+                    return 400, {"error": "Valid device name required"}, "application/json; charset=utf-8"
+                await self.push_to_parents(fid, {"type": "CHILD_STATUS", "child": updated})
+                return 200, {"ok": True, "child": updated}, "application/json; charset=utf-8"
 
             if method == "PUT" and sub == "policy":
                 policy = self.db.update_policy(child_id, body)
@@ -705,9 +718,18 @@ class SafeNestServer:
                     "SCAN_MEDIA",
                     "TRANSFER_MEDIA",
                     "RELEASE_DEVICE_OWNER",
+                    "UNPAIR_NOW",
+                    "FOCUS_MODE",
                 }
                 if cmd_type not in allowed:
                     return 400, {"error": f"Unsupported command_type: {cmd_type}"}, "application/json; charset=utf-8"
+
+                if cmd_type == "UNPAIR_NOW":
+                    cmd = self.db.enqueue_command(child_id, "UNPAIR_NOW", payload)
+                    delivered = await self.push_to_child(child_id, {"type": "COMMAND", "command": cmd})
+                    self.db.delete_child(child_id, revoke=True)
+                    await self.push_to_parents(fid, {"type": "CHILD_REMOVED", "child_id": child_id})
+                    return 200, {"ok": True, "command": cmd, "delivered_live": delivered}, "application/json; charset=utf-8"
 
                 updated_policy = None
                 if cmd_type == "LOCK_NOW":
@@ -716,6 +738,13 @@ class SafeNestServer:
                     updated_policy = self.db.update_policy(child_id, {"force_lock_until": until})
                 elif cmd_type == "UNLOCK_NOW":
                     updated_policy = self.db.update_policy(child_id, {"force_lock_until": 0})
+                elif cmd_type == "FOCUS_MODE":
+                    mins = int(payload.get("minutes", 0) or 0)
+                    f_until = (now_ms() + mins * 60_000) if mins > 0 else (0 if mins == 0 else -1)
+                    updates: dict[str, Any] = {"focus_until": f_until}
+                    if isinstance(payload.get("allowed_packages"), list):
+                        updates["focus_allowed_packages"] = payload["allowed_packages"]
+                    updated_policy = self.db.update_policy(child_id, updates)
                 elif cmd_type == "GRANT_BONUS":
                     add_mins = max(1, int(payload.get("minutes", 15) or 15))
                     cur_pol = self.db.get_policy_for_child(child_id, include_pin_verifier=False)

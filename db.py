@@ -144,7 +144,19 @@ class SafeNestDB:
                 force_lock_until INTEGER NOT NULL DEFAULT 0,
                 auto_media_sync INTEGER NOT NULL DEFAULT 0,
                 hard_lock_enabled INTEGER NOT NULL DEFAULT 0,
+                focus_until INTEGER NOT NULL DEFAULT 0,
+                focus_allowed_packages_json TEXT NOT NULL DEFAULT '[]',
+                geofence_enabled INTEGER NOT NULL DEFAULT 0,
+                geofence_name TEXT NOT NULL DEFAULT 'Home',
+                geofence_lat REAL NOT NULL DEFAULT 0,
+                geofence_lng REAL NOT NULL DEFAULT 0,
+                geofence_radius_m INTEGER NOT NULL DEFAULT 300,
                 updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS revoked_children (
+                child_id TEXT PRIMARY KEY,
+                revoked_at INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS installed_apps (
@@ -225,6 +237,13 @@ class SafeNestDB:
             "ALTER TABLE children ADD COLUMN device_owner_active INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE policies ADD COLUMN auto_media_sync INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE policies ADD COLUMN hard_lock_enabled INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE policies ADD COLUMN focus_until INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE policies ADD COLUMN focus_allowed_packages_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE policies ADD COLUMN geofence_enabled INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE policies ADD COLUMN geofence_name TEXT NOT NULL DEFAULT 'Home'",
+            "ALTER TABLE policies ADD COLUMN geofence_lat REAL NOT NULL DEFAULT 0",
+            "ALTER TABLE policies ADD COLUMN geofence_lng REAL NOT NULL DEFAULT 0",
+            "ALTER TABLE policies ADD COLUMN geofence_radius_m INTEGER NOT NULL DEFAULT 300",
         ):
             try:
                 self.conn.execute(alter_sql)
@@ -541,10 +560,34 @@ class SafeNestDB:
             result.append(item)
         return result
 
-    def delete_child(self, child_id: str) -> bool:
+    def delete_child(self, child_id: str, revoke: bool = True) -> bool:
+        ts = now_ms()
         with self.conn:
+            if revoke:
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO revoked_children (child_id, revoked_at) VALUES (?, ?)",
+                    (child_id, ts),
+                )
             cur = self.conn.execute("DELETE FROM children WHERE id = ?", (child_id,))
         return cur.rowcount > 0
+
+    def is_child_revoked(self, child_id: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM revoked_children WHERE child_id = ?",
+            (child_id,),
+        ).fetchone()
+        return row is not None
+
+    def rename_child(self, child_id: str, new_name: str) -> dict[str, Any] | None:
+        clean = new_name.strip()[:60]
+        if not clean:
+            return None
+        with self.conn:
+            cur = self.conn.execute("UPDATE children SET name = ? WHERE id = ?", (clean, child_id))
+        if cur.rowcount <= 0:
+            return None
+        row = self.get_child(child_id)
+        return self._sanitize_child(row) if row else None
 
     @staticmethod
     def _sanitize_child(child: dict[str, Any]) -> dict[str, Any]:
@@ -596,6 +639,13 @@ class SafeNestDB:
             "force_lock_until": row["force_lock_until"],
             "auto_media_sync": bool(row["auto_media_sync"]),
             "hard_lock_enabled": bool(row["hard_lock_enabled"]),
+            "focus_until": row["focus_until"],
+            "focus_allowed_packages": json.loads(row["focus_allowed_packages_json"] or "[]"),
+            "geofence_enabled": bool(row["geofence_enabled"]),
+            "geofence_name": row["geofence_name"] or "Home",
+            "geofence_lat": float(row["geofence_lat"] or 0.0),
+            "geofence_lng": float(row["geofence_lng"] or 0.0),
+            "geofence_radius_m": int(row["geofence_radius_m"] or 300),
             "updated_at": row["updated_at"],
         }
         if include_pin_verifier:
@@ -666,6 +716,17 @@ class SafeNestDB:
         force_lock_until = int(updates.get("force_lock_until", existing["force_lock_until"]))
         auto_media_sync = 1 if updates.get("auto_media_sync", existing["auto_media_sync"]) else 0
         hard_lock_enabled = 1 if updates.get("hard_lock_enabled", existing["hard_lock_enabled"]) else 0
+        focus_until = int(updates.get("focus_until", existing["focus_until"]))
+        raw_focus_pkgs = updates.get("focus_allowed_packages", existing["focus_allowed_packages"])
+        if not isinstance(raw_focus_pkgs, list):
+            raw_focus_pkgs = existing["focus_allowed_packages"]
+        focus_allowed = sorted({str(p).strip() for p in raw_focus_pkgs if str(p).strip()})
+
+        geofence_enabled = 1 if updates.get("geofence_enabled", existing["geofence_enabled"]) else 0
+        geofence_name = str(updates.get("geofence_name", existing["geofence_name"]))[:40] or "Home"
+        geofence_lat = float(updates.get("geofence_lat", existing["geofence_lat"]) or 0.0)
+        geofence_lng = float(updates.get("geofence_lng", existing["geofence_lng"]) or 0.0)
+        geofence_radius_m = max(100, min(50000, int(updates.get("geofence_radius_m", existing["geofence_radius_m"]) or 300)))
         ts = now_ms()
 
         with self.conn:
@@ -687,6 +748,13 @@ class SafeNestDB:
                     force_lock_until = ?,
                     auto_media_sync = ?,
                     hard_lock_enabled = ?,
+                    focus_until = ?,
+                    focus_allowed_packages_json = ?,
+                    geofence_enabled = ?,
+                    geofence_name = ?,
+                    geofence_lat = ?,
+                    geofence_lng = ?,
+                    geofence_radius_m = ?,
                     updated_at = ?
                 WHERE child_id = ?
                 """,
@@ -706,6 +774,13 @@ class SafeNestDB:
                     force_lock_until,
                     auto_media_sync,
                     hard_lock_enabled,
+                    focus_until,
+                    json.dumps(focus_allowed),
+                    geofence_enabled,
+                    geofence_name,
+                    geofence_lat,
+                    geofence_lng,
+                    geofence_radius_m,
                     ts,
                     child_id,
                 ),
