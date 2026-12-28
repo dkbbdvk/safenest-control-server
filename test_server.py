@@ -182,11 +182,19 @@ class SafeNestServerTests(unittest.IsolatedAsyncioTestCase):
         child_token = child_pair["child_token"]
         self.assertIn("pin_hash", child_pair["policy"])
 
-        # Pairing code cannot be reused
+        # Same active pairing code can pair unlimited child devices; invalid code fails
+        status, second_pair = await self._http_async(
+            "POST",
+            "/api/child/pair",
+            {"pairing_code": pairing_code, "device_name": "Second Phone"},
+        )
+        self.assertEqual(status, 201)
+        self.assertNotEqual(second_pair["child_id"], child_id)
+
         status, _ = await self._http_async(
             "POST",
             "/api/child/pair",
-            {"pairing_code": pairing_code, "device_name": "Second"},
+            {"pairing_code": "INVALID", "device_name": "Bad"},
         )
         self.assertEqual(status, 400)
 
@@ -335,8 +343,82 @@ class SafeNestServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(snap["locations"]), 1)
         self.assertGreaterEqual(len(snap["alerts"]), 2)
 
+        # Broadcast notice to all paired children -> live child receives SEND_NOTICE
+        status, notice_res = await self._http_async(
+            "POST",
+            "/api/parent/notice",
+            {"title": "HOMEWORK", "message": "Stop gaming and study now!"},
+            token=parent_token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(notice_res["sent_count"], 2)
+        c_notice = await child_ws.recv_json()
+        self.assertEqual(c_notice["type"], "COMMAND")
+        self.assertEqual(c_notice["command"]["command_type"], "SEND_NOTICE")
+        self.assertEqual(c_notice["command"]["payload"]["title"], "HOMEWORK")
+
         await child_ws.close()
         await parent_ws.close()
+
+    async def test_restore_after_ephemeral_db_reset(self) -> None:
+        # Simulate restoring family + 2 children onto a fresh/restarted DB
+        status, hijack_attempt = await self._http_async(
+            "POST",
+            "/api/family/restore",
+            {
+                "family_id": "fam_custom01",
+                "family_name": "Hacker Family",
+                "parent_token": "tok_parent_custom_1",
+                "pin_salt": "00112233445566778899aabbccddeeff",
+                "pin_hash": "deadbeef" * 8,
+                "children": [
+                    {"id": "child_a", "name": "Phone A", "model": "Redmi"},
+                    {"id": "child_b", "name": "Phone B", "model": "Realme"},
+                ],
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(hijack_attempt["children"]), 2)
+
+        # Wrong token cannot hijack existing family_id
+        status, bad_restore = await self._http_async(
+            "POST",
+            "/api/family/restore",
+            {
+                "family_id": "fam_custom01",
+                "family_name": "Evil",
+                "parent_token": "wrong_token",
+                "pin_salt": "00112233445566778899aabbccddeeff",
+                "pin_hash": "deadbeef" * 8,
+            },
+        )
+        self.assertEqual(status, 403)
+        self.assertIn("error", bad_restore)
+
+        # Child device re-binds its own token after server restart
+        status, child_restore = await self._http_async(
+            "POST",
+            "/api/child/restore",
+            {
+                "child_id": "child_a",
+                "child_token": "tok_child_a_secret",
+                "family_id": "fam_custom01",
+                "device_name": "Phone A",
+                "model": "Redmi",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(child_restore["family_id"], "fam_custom01")
+
+        # Restored child token now authenticates heartbeat
+        status, hb = await self._http_async(
+            "POST",
+            "/api/child/heartbeat",
+            {"battery_pct": 88},
+            token="tok_child_a_secret",
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(hb["ok"])
 
     async def test_pbkdf2_rfc_vectors_and_pin_rotation(self) -> None:
         self.assertEqual(
