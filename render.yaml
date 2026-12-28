@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: safenest-control-server
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PORT
+        value: 8765
+      - key: SAFENEST_DB
+        value: /tmp/safenest.db
