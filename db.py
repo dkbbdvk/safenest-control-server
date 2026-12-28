@@ -219,6 +219,8 @@ class SafeNestDB:
             "family_id": family_id,
             "family_name": name.strip(),
             "parent_token": parent_token,
+            "pin_salt": pin_salt,
+            "pin_hash": pin_hash,
             "pairing_code": pairing["code"],
             "pairing_expires_at": pairing["expires_at"],
         }
@@ -234,6 +236,8 @@ class SafeNestDB:
             "family_id": row["id"],
             "family_name": row["name"],
             "parent_token": row["parent_token"],
+            "pin_salt": row["pin_salt"],
+            "pin_hash": row["pin_hash"],
         }
 
     def get_family_by_token(self, token: str) -> dict[str, Any] | None:
@@ -272,7 +276,7 @@ class SafeNestDB:
             )
         return pin_salt, pin_hash
 
-    def create_pairing_code(self, family_id: str, ttl_seconds: int = 900) -> dict[str, Any]:
+    def create_pairing_code(self, family_id: str, ttl_seconds: int = 86400) -> dict[str, Any]:
         ts = now_ms()
         expires_at = ts + ttl_seconds * 1000
         for _ in range(10):
@@ -284,7 +288,7 @@ class SafeNestDB:
             if not exists:
                 with self.conn:
                     self.conn.execute(
-                        "DELETE FROM pairing_codes WHERE expires_at < ? OR (family_id = ? AND used_by_child_id IS NULL)",
+                        "DELETE FROM pairing_codes WHERE expires_at < ? OR family_id = ?",
                         (ts, family_id),
                     )
                     self.conn.execute(
@@ -309,7 +313,7 @@ class SafeNestDB:
             "SELECT * FROM pairing_codes WHERE code = ?",
             (code,),
         ).fetchone()
-        if not row or row["used_by_child_id"] is not None or row["expires_at"] < ts:
+        if not row or row["expires_at"] < ts:
             return None
 
         family = self.get_family_by_id(row["family_id"])
@@ -341,10 +345,6 @@ class SafeNestDB:
                 "INSERT INTO policies (child_id, updated_at) VALUES (?, ?)",
                 (child_id, ts),
             )
-            self.conn.execute(
-                "UPDATE pairing_codes SET used_by_child_id = ? WHERE code = ?",
-                (child_id, code),
-            )
         self.add_alert(
             child_id,
             "DEVICE_PAIRED",
@@ -357,6 +357,125 @@ class SafeNestDB:
             "family_id": family["id"],
             "family_name": family["name"],
             "child_name": clean_name,
+            "policy": self.get_policy_for_child(child_id, include_pin_verifier=True),
+        }
+
+    def restore_family_and_children(
+        self,
+        family_id: str,
+        family_name: str,
+        parent_token: str,
+        pin_salt: str,
+        pin_hash: str,
+        children_data: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        existing = self.get_family_by_id(family_id)
+        if existing:
+            if not hmac.compare_digest(existing["parent_token"], parent_token):
+                return None
+        else:
+            ts = now_ms()
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO families (id, name, pin_hash, pin_salt, parent_token, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (family_id, family_name.strip() or "Family", pin_hash, pin_salt, parent_token, ts),
+                )
+
+        for item in children_data:
+            cid = str(item.get("id", "")).strip()
+            if not cid:
+                continue
+            c_exists = self.get_child(cid)
+            if not c_exists:
+                ts = now_ms()
+                temp_tok = str(item.get("child_token", "")).strip() or generate_token()
+                with self.conn:
+                    self.conn.execute(
+                        """
+                        INSERT INTO children (
+                            id, family_id, name, model, android_version, child_token, last_seen_at, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            cid,
+                            family_id,
+                            str(item.get("name", "Child Device")).strip() or "Child Device",
+                            str(item.get("model", "")).strip(),
+                            str(item.get("android_version", "")).strip(),
+                            temp_tok,
+                            int(item.get("last_seen_at", 0) or 0),
+                            ts,
+                        ),
+                    )
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO policies (child_id, updated_at) VALUES (?, ?)",
+                        (cid, ts),
+                    )
+                if isinstance(item.get("policy"), dict):
+                    self.update_policy(cid, item["policy"])
+        return {
+            "family_id": family_id,
+            "family_name": family_name.strip() or "Family",
+            "children": self.list_children_for_family(family_id),
+        }
+
+    def restore_child(
+        self,
+        child_id: str,
+        child_token: str,
+        family_id: str,
+        device_name: str,
+        model: str = "",
+        android_version: str = "",
+    ) -> dict[str, Any] | None:
+        family = self.get_family_by_id(family_id)
+        if not family:
+            return None
+        existing = self.get_child(child_id)
+        if existing:
+            if existing["family_id"] != family_id:
+                return None
+            # Allow the physical child phone holding this child_id to re-bind its token if it was restored via parent cache
+            if not hmac.compare_digest(existing["child_token"], child_token):
+                if existing["last_seen_at"] == 0:
+                    with self.conn:
+                        self.conn.execute(
+                            "UPDATE children SET child_token = ? WHERE id = ?",
+                            (child_token, child_id),
+                        )
+                else:
+                    return None
+        else:
+            ts = now_ms()
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO children (
+                        id, family_id, name, model, android_version, child_token, last_seen_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        child_id,
+                        family_id,
+                        device_name.strip() or model.strip() or "Child Device",
+                        model.strip(),
+                        android_version.strip(),
+                        child_token,
+                        ts,
+                        ts,
+                    ),
+                )
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO policies (child_id, updated_at) VALUES (?, ?)",
+                    (child_id, ts),
+                )
+        return {
+            "child_id": child_id,
+            "family_id": family_id,
+            "family_name": family["name"],
             "policy": self.get_policy_for_child(child_id, include_pin_verifier=True),
         }
 
