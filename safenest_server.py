@@ -462,6 +462,35 @@ class SafeNestServer:
             )
             return 201, {"ok": True, **paired}, "application/json; charset=utf-8"
 
+        if method == "POST" and path == "/api/family/restore":
+            fid = str(body.get("family_id", "")).strip()
+            fname = str(body.get("family_name", "")).strip() or "Family"
+            ptoken = str(body.get("parent_token", "")).strip() or self._extract_bearer(headers)
+            psalt = str(body.get("pin_salt", "")).strip()
+            phash = str(body.get("pin_hash", "")).strip()
+            children_data = body.get("children") if isinstance(body.get("children"), list) else []
+            if not fid or not ptoken or not psalt or not phash:
+                return 400, {"error": "Missing restore family fields"}, "application/json; charset=utf-8"
+            restored = self.db.restore_family_and_children(fid, fname, ptoken, psalt, phash, children_data)
+            if not restored:
+                return 403, {"error": "Family restore rejected: token mismatch"}, "application/json; charset=utf-8"
+            restored["children"] = self._attach_ws_online(restored["children"])
+            return 200, {"ok": True, **restored}, "application/json; charset=utf-8"
+
+        if method == "POST" and path == "/api/child/restore":
+            cid = str(body.get("child_id", "")).strip()
+            ctoken = str(body.get("child_token", "")).strip() or self._extract_bearer(headers)
+            fid = str(body.get("family_id", "")).strip()
+            dev_name = str(body.get("device_name", "")).strip()
+            model = str(body.get("model", "")).strip()
+            android_ver = str(body.get("android_version", "")).strip()
+            if not cid or not ctoken or not fid:
+                return 400, {"error": "Missing restore child fields"}, "application/json; charset=utf-8"
+            restored = self.db.restore_child(cid, ctoken, fid, dev_name, model, android_ver)
+            if not restored:
+                return 404, {"error": "Family not yet restored on server"}, "application/json; charset=utf-8"
+            return 200, {"ok": True, **restored}, "application/json; charset=utf-8"
+
         # ---- Parent-only endpoints ----
         if path.startswith("/api/family/") or path.startswith("/api/parent/"):
             family = self._auth_parent(headers)
@@ -523,6 +552,36 @@ class SafeNestServer:
                 "children": children,
             }, "application/json; charset=utf-8"
 
+        if method == "POST" and path == "/api/parent/notice":
+            title = str(body.get("title", "SYSTEM NOTICE")).strip() or "SYSTEM NOTICE"
+            message = str(body.get("message", "")).strip()
+            if not message:
+                return 400, {"error": "Notice message is required"}, "application/json; charset=utf-8"
+            payload = {
+                "title": title,
+                "message": message,
+                "priority": str(body.get("priority", "HIGH")).upper(),
+                "play_sound": bool(body.get("play_sound", True)),
+                "require_ack": bool(body.get("require_ack", True)),
+            }
+            requested_ids = body.get("child_ids")
+            all_children = self.db.list_children_for_family(fid)
+            target_ids = (
+                [c["id"] for c in all_children if c["id"] in requested_ids]
+                if isinstance(requested_ids, list) and requested_ids
+                else [c["id"] for c in all_children]
+            )
+            sent_count = 0
+            live_count = 0
+            for cid in target_ids:
+                cmd = self.db.enqueue_command(cid, "SEND_NOTICE", payload)
+                delivered = await self.push_to_child(cid, {"type": "COMMAND", "command": cmd})
+                if delivered:
+                    self.db.mark_command_status(cid, cmd["id"], "DELIVERED")
+                    live_count += 1
+                sent_count += 1
+            return 200, {"ok": True, "sent_count": sent_count, "live_count": live_count}, "application/json; charset=utf-8"
+
         # /api/parent/child/<child_id>[/action]
         parts = [p for p in path.split("/") if p]
         if len(parts) >= 4 and parts[:3] == ["api", "parent", "child"]:
@@ -570,6 +629,7 @@ class SafeNestServer:
                     "STOP_ALARM",
                     "REQUEST_LOCATION",
                     "SYNC_NOW",
+                    "SEND_NOTICE",
                 }
                 if cmd_type not in allowed:
                     return 400, {"error": f"Unsupported command_type: {cmd_type}"}, "application/json; charset=utf-8"
@@ -692,22 +752,22 @@ class SafeNestServer:
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>SafeNest Control Server</title>
-  <style>
-    body {{ font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; }}
-    .card {{ max-width: 560px; margin: 32px auto; background: #1e293b; border: 1px solid #334155; border-radius: 16px; padding: 24px; box-shadow: 0 12px 30px rgba(0,0,0,0.35); }}
-    h1 {{ margin: 0 0 8px; color: #38bdf8; font-size: 24px; }}
-    p {{ color: #94a3b8; line-height: 1.5; }}
+    <style>
+    body {{ font-family: monospace; background: #020604; color: #c8facc; margin: 0; padding: 24px; }}
+    .card {{ max-width: 580px; margin: 32px auto; background: #07110b; border: 1px solid #00ff66; border-radius: 12px; padding: 24px; box-shadow: 0 0 24px rgba(0,255,102,0.18); }}
+    h1 {{ margin: 0 0 8px; color: #00ff66; font-size: 22px; }}
+    p {{ color: #6ee7b7; line-height: 1.5; }}
     .grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 20px; }}
-    .stat {{ background: #0f172a; border: 1px solid #334155; border-radius: 12px; padding: 14px; text-align: center; }}
-    .num {{ font-size: 24px; font-weight: 700; color: #4ade80; }}
-    .lbl {{ font-size: 12px; color: #94a3b8; margin-top: 4px; }}
-    code {{ background: #0f172a; padding: 2px 6px; border-radius: 6px; color: #f8fafc; }}
+    .stat {{ background: #020604; border: 1px solid #14532d; border-radius: 8px; padding: 14px; text-align: center; }}
+    .num {{ font-size: 24px; font-weight: 700; color: #00ff66; }}
+    .lbl {{ font-size: 12px; color: #6ee7b7; margin-top: 4px; }}
+    code {{ background: #020604; padding: 2px 6px; border: 1px solid #14532d; border-radius: 4px; color: #00ff66; }}
   </style>
 </head>
 <body>
   <div class="card">
-    <h1>SafeNest Parental Control Server</h1>
-    <p>Server is running and accepting connections from <strong>SafeNest Parent</strong> and <strong>SafeNest Kids</strong> Android apps.</p>
+    <h1>[ SAFENEST // C2 SERVER ONLINE ]</h1>
+    <p>&gt; Uplink active for <strong>SafeNest Parent</strong> &amp; <strong>SafeNest Kids</strong> nodes.</p>
     <div class="grid">
       <div class="stat"><div class="num">{html.escape(str(fam_count))}</div><div class="lbl">Families</div></div>
       <div class="stat"><div class="num">{html.escape(str(child_count))}</div><div class="lbl">Paired Devices</div></div>
