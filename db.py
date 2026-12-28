@@ -122,6 +122,7 @@ class SafeNestDB:
                 usage_access_active INTEGER NOT NULL DEFAULT 0,
                 location_perm_active INTEGER NOT NULL DEFAULT 0,
                 media_perm_active INTEGER NOT NULL DEFAULT 0,
+                device_owner_active INTEGER NOT NULL DEFAULT 0,
                 last_seen_at INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL
             );
@@ -142,6 +143,7 @@ class SafeNestDB:
                 uninstall_protection INTEGER NOT NULL DEFAULT 1,
                 force_lock_until INTEGER NOT NULL DEFAULT 0,
                 auto_media_sync INTEGER NOT NULL DEFAULT 0,
+                hard_lock_enabled INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL
             );
 
@@ -220,7 +222,9 @@ class SafeNestDB:
         # Safe additive migrations for pre-existing DBs
         for alter_sql in (
             "ALTER TABLE children ADD COLUMN media_perm_active INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE children ADD COLUMN device_owner_active INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE policies ADD COLUMN auto_media_sync INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE policies ADD COLUMN hard_lock_enabled INTEGER NOT NULL DEFAULT 0",
         ):
             try:
                 self.conn.execute(alter_sql)
@@ -557,6 +561,7 @@ class SafeNestDB:
             "usage_access_active",
             "location_perm_active",
             "media_perm_active",
+            "device_owner_active",
         ):
             sanitized[bool_col] = bool(sanitized.get(bool_col, 0))
         return sanitized
@@ -590,6 +595,7 @@ class SafeNestDB:
             "uninstall_protection": bool(row["uninstall_protection"]),
             "force_lock_until": row["force_lock_until"],
             "auto_media_sync": bool(row["auto_media_sync"]),
+            "hard_lock_enabled": bool(row["hard_lock_enabled"]),
             "updated_at": row["updated_at"],
         }
         if include_pin_verifier:
@@ -659,6 +665,7 @@ class SafeNestDB:
         uninstall_prot = 1 if updates.get("uninstall_protection", existing["uninstall_protection"]) else 0
         force_lock_until = int(updates.get("force_lock_until", existing["force_lock_until"]))
         auto_media_sync = 1 if updates.get("auto_media_sync", existing["auto_media_sync"]) else 0
+        hard_lock_enabled = 1 if updates.get("hard_lock_enabled", existing["hard_lock_enabled"]) else 0
         ts = now_ms()
 
         with self.conn:
@@ -679,6 +686,7 @@ class SafeNestDB:
                     uninstall_protection = ?,
                     force_lock_until = ?,
                     auto_media_sync = ?,
+                    hard_lock_enabled = ?,
                     updated_at = ?
                 WHERE child_id = ?
                 """,
@@ -697,6 +705,7 @@ class SafeNestDB:
                     uninstall_prot,
                     force_lock_until,
                     auto_media_sync,
+                    hard_lock_enabled,
                     ts,
                     child_id,
                 ),
@@ -722,6 +731,7 @@ class SafeNestDB:
                     usage_access_active = ?,
                     location_perm_active = ?,
                     media_perm_active = ?,
+                    device_owner_active = ?,
                     last_seen_at = ?
                 WHERE id = ?
                 """,
@@ -737,6 +747,7 @@ class SafeNestDB:
                     1 if data.get("usage_access_active") else 0,
                     1 if data.get("location_perm_active") else 0,
                     1 if data.get("media_perm_active") else 0,
+                    1 if data.get("device_owner_active") else 0,
                     ts,
                     child_id,
                 ),

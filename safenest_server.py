@@ -704,6 +704,7 @@ class SafeNestServer:
                     "SEND_NOTICE",
                     "SCAN_MEDIA",
                     "TRANSFER_MEDIA",
+                    "RELEASE_DEVICE_OWNER",
                 }
                 if cmd_type not in allowed:
                     return 400, {"error": f"Unsupported command_type: {cmd_type}"}, "application/json; charset=utf-8"
