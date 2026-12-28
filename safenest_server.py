@@ -27,7 +27,17 @@ logging.basicConfig(
 log = logging.getLogger("safenest")
 
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-MAX_HTTP_BODY = 2 * 1024 * 1024  # 2 MB
+MAX_HTTP_BODY = 3 * 1024 * 1024  # 3 MB per request/chunk
+MAX_MEDIA_FILE_BYTES = 200 * 1024 * 1024  # 200 MB per media item safety cap
+MAX_RELAY_CACHE_BYTES = 250 * 1024 * 1024  # 250 MB ephemeral relay cap
+
+
+@dataclass
+class FileDownload:
+    path: Path
+    mime_type: str
+    filename: str
+    size: int
 
 
 @dataclass(eq=False)
@@ -113,9 +123,40 @@ class SafeNestServer:
 
     def __init__(self, db_path: str | Path) -> None:
         self.db = SafeNestDB(db_path)
+        self.relay_dir = Path(self.db.db_path).resolve().parent / "media_relay"
+        self.relay_dir.mkdir(parents=True, exist_ok=True)
         self.parent_sockets: dict[str, set[WsClient]] = {}
         self.child_sockets: dict[str, set[WsClient]] = {}
         self._server: asyncio.AbstractServer | None = None
+
+    def _safe_relay_stem(self, child_id: str, media_id: str) -> Path:
+        safe_cid = "".join(c if c.isalnum() or c in "-_" else "_" for c in child_id)
+        safe_mid = "".join(c if c.isalnum() or c in "-_" else "_" for c in media_id)
+        return self.relay_dir / f"{safe_cid}__{safe_mid}"
+
+    def _cleanup_relay_cache(self, max_age_sec: int = 1200) -> None:
+        try:
+            now = time.time()
+            entries: list[tuple[float, int, Path]] = []
+            total = 0
+            for p in self.relay_dir.iterdir():
+                if not p.is_file():
+                    continue
+                st = p.stat()
+                if now - st.st_mtime > max_age_sec:
+                    p.unlink(missing_ok=True)
+                    continue
+                total += st.st_size
+                entries.append((st.st_mtime, st.st_size, p))
+            if total > MAX_RELAY_CACHE_BYTES:
+                entries.sort(key=lambda x: x[0])
+                for _, sz, p in entries:
+                    if total <= MAX_RELAY_CACHE_BYTES:
+                        break
+                    p.unlink(missing_ok=True)
+                    total -= sz
+        except Exception:
+            pass
 
     async def start(self, host: str = "0.0.0.0", port: int = 8765) -> int:
         self._server = await asyncio.start_server(self._handle_connection, host, port)
@@ -230,14 +271,37 @@ class SafeNestServer:
         reasons = {
             200: "OK",
             201: "Created",
+            202: "Accepted",
             400: "Bad Request",
             401: "Unauthorized",
             403: "Forbidden",
             404: "Not Found",
             405: "Method Not Allowed",
+            409: "Conflict",
             413: "Payload Too Large",
             500: "Internal Server Error",
         }
+        if isinstance(payload, FileDownload):
+            safe_name = payload.filename.replace('"', "_").replace("\r", "").replace("\n", "")
+            header_lines = [
+                f"HTTP/1.1 {status} {reasons.get(status, 'OK')}",
+                f"Content-Type: {payload.mime_type or 'application/octet-stream'}",
+                f"Content-Length: {payload.size}",
+                f'Content-Disposition: attachment; filename="{safe_name}"',
+                "Access-Control-Allow-Origin: *",
+                "Connection: close",
+            ]
+            writer.write(("\r\n".join(header_lines) + "\r\n\r\n").encode("ascii"))
+            await writer.drain()
+            with payload.path.open("rb") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    writer.write(chunk)
+                    await writer.drain()
+            return
+
         if isinstance(payload, (dict, list)):
             body = json.dumps(payload).encode("utf-8")
         elif isinstance(payload, bytes):
@@ -418,10 +482,18 @@ class SafeNestServer:
             return 200, {"ok": True}, "application/json; charset=utf-8"
 
         if method == "GET" and path == "/health":
-            return 200, {"ok": True, "service": "SafeNest", "version": "1.0.0", "time_ms": now_ms()}, "application/json; charset=utf-8"
+            return 200, {"ok": True, "service": "SafeNest", "version": "1.1.0", "time_ms": now_ms()}, "application/json; charset=utf-8"
 
         if method == "GET" and path == "/":
             return 200, self._render_status_html(), "text/html; charset=utf-8"
+
+        # Binary media chunk upload from child (must bypass JSON parsing)
+        parts = [p for p in path.split("/") if p]
+        if method == "POST" and len(parts) == 5 and parts[:3] == ["api", "child", "media"] and parts[4] == "chunk":
+            child = self._auth_child(headers)
+            if not child:
+                return 401, {"error": "Child authentication required"}, "application/json; charset=utf-8"
+            return await self._handle_child_media_chunk(child, parts[3], query, body_bytes)
 
         try:
             body = self._parse_json(body_bytes) if method in ("POST", "PUT", "PATCH") else {}
@@ -630,6 +702,8 @@ class SafeNestServer:
                     "REQUEST_LOCATION",
                     "SYNC_NOW",
                     "SEND_NOTICE",
+                    "SCAN_MEDIA",
+                    "TRANSFER_MEDIA",
                 }
                 if cmd_type not in allowed:
                     return 400, {"error": f"Unsupported command_type: {cmd_type}"}, "application/json; charset=utf-8"
@@ -668,6 +742,82 @@ class SafeNestServer:
                 self.db.mark_alerts_read(child_id)
                 return 200, {"ok": True}, "application/json; charset=utf-8"
 
+            if method == "GET" and sub == "media":
+                mtype = query.get("type", ["all"])[0].lower()
+                if mtype not in ("photo", "video"):
+                    mtype = None
+                limit = int(query.get("limit", ["120"])[0] or "120")
+                offset = int(query.get("offset", ["0"])[0] or "0")
+                res = self.db.list_child_media(child_id, mtype, limit=limit, offset=offset)
+                return 200, {"ok": True, **res}, "application/json; charset=utf-8"
+
+            if method == "POST" and sub == "media/scan":
+                force = bool(body.get("force", True))
+                cmd = self.db.enqueue_command(child_id, "SCAN_MEDIA", {"force": force})
+                delivered = await self.push_to_child(child_id, {"type": "COMMAND", "command": cmd})
+                if delivered:
+                    self.db.mark_command_status(child_id, cmd["id"], "DELIVERED")
+                return 200, {"ok": True, "delivered_live": delivered}, "application/json; charset=utf-8"
+
+            if method == "POST" and sub == "media/request":
+                media_ids = body.get("media_ids", [])
+                if not isinstance(media_ids, list) or not media_ids:
+                    return 400, {"error": "media_ids list required"}, "application/json; charset=utf-8"
+                clean_ids = [str(m).strip() for m in media_ids[:25] if str(m).strip()]
+                need_upload, already_ready = self.db.request_child_media(child_id, clean_ids)
+                delivered = False
+                if need_upload:
+                    cmd = self.db.enqueue_command(child_id, "TRANSFER_MEDIA", {"media_ids": need_upload})
+                    delivered = await self.push_to_child(child_id, {"type": "COMMAND", "command": cmd})
+                    if delivered:
+                        self.db.mark_command_status(child_id, cmd["id"], "DELIVERED")
+                return 200, {
+                    "ok": True,
+                    "requested": clean_ids,
+                    "queued_upload": need_upload,
+                    "already_ready": already_ready,
+                    "delivered_live": delivered,
+                }, "application/json; charset=utf-8"
+
+            if len(parts) == 7 and parts[4] == "media" and parts[6] == "download" and method == "GET":
+                media_id = parts[5]
+                item = self.db.get_child_media_item(child_id, media_id)
+                if not item:
+                    return 404, {"error": "Media item not found"}, "application/json; charset=utf-8"
+                rpath = Path(item["relay_path"]) if item["relay_path"] else Path("")
+                if item["relay_state"] == "READY" and item["relay_path"] and rpath.exists():
+                    return 200, FileDownload(
+                        path=rpath,
+                        mime_type=item["mime_type"] or "application/octet-stream",
+                        filename=item["display_name"] or f"{media_id}.bin",
+                        size=rpath.stat().st_size,
+                    ), item["mime_type"] or "application/octet-stream"
+                if item["relay_state"] == "FAILED":
+                    return 409, {"ok": False, "error": item["relay_error"] or "Upload failed on child device"}, "application/json; charset=utf-8"
+                if item["relay_state"] not in ("REQUESTED", "UPLOADING"):
+                    need_upload, _ = self.db.request_child_media(child_id, [media_id])
+                    if need_upload:
+                        cmd = self.db.enqueue_command(child_id, "TRANSFER_MEDIA", {"media_ids": need_upload})
+                        await self.push_to_child(child_id, {"type": "COMMAND", "command": cmd})
+                return 202, {"ok": False, "pending": True, "status": item["relay_state"]}, "application/json; charset=utf-8"
+
+            if len(parts) == 7 and parts[4] == "media" and parts[6] == "ack" and method == "POST":
+                media_id = parts[5]
+                item = self.db.get_child_media_item(child_id, media_id)
+                if item and item["relay_path"]:
+                    try:
+                        Path(item["relay_path"]).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                stem = self._safe_relay_stem(child_id, media_id)
+                for suffix in (".part", ".ready"):
+                    try:
+                        Path(str(stem) + suffix).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                self.db.set_media_relay_state(child_id, media_id, "DELIVERED", "", "")
+                return 200, {"ok": True}, "application/json; charset=utf-8"
+
         return 404, {"error": "Parent route not found"}, "application/json; charset=utf-8"
 
     async def _dispatch_child(
@@ -685,8 +835,14 @@ class SafeNestServer:
             child_state["ws_online"] = self.is_child_ws_online(cid)
             policy = self.db.get_policy_for_child(cid, include_pin_verifier=True)
             pending = self.db.get_pending_commands(cid)
+            pending_media = self.db.get_requested_media_ids(cid, limit=15)
             await self.push_to_parents(fid, {"type": "CHILD_STATUS", "child": child_state})
-            return 200, {"ok": True, "policy": policy, "pending_commands": pending}, "application/json; charset=utf-8"
+            return 200, {
+                "ok": True,
+                "policy": policy,
+                "pending_commands": pending,
+                "pending_media_ids": pending_media,
+            }, "application/json; charset=utf-8"
 
         if method == "POST" and path == "/api/child/apps":
             apps = body.get("apps", [])
@@ -740,7 +896,87 @@ class SafeNestServer:
                 )
             return 200, {"ok": ok}, "application/json; charset=utf-8"
 
+        if method == "POST" and path == "/api/child/media/index":
+            items = body.get("items", [])
+            if not isinstance(items, list):
+                return 400, {"error": "items list required"}, "application/json; charset=utf-8"
+            count = self.db.upsert_child_media(cid, items[:100])
+            pending_media = self.db.get_requested_media_ids(cid, limit=15)
+            await self.push_to_parents(
+                fid,
+                {"type": "MEDIA_INDEX_UPDATED", "child_id": cid, "count": count},
+            )
+            return 200, {"ok": True, "count": count, "pending_media_ids": pending_media}, "application/json; charset=utf-8"
+
+        child_parts = [p for p in path.split("/") if p]
+        if method == "POST" and len(child_parts) == 5 and child_parts[:3] == ["api", "child", "media"] and child_parts[4] == "failed":
+            media_id = child_parts[3]
+            err_msg = str(body.get("error", "Upload failed")).strip()[:200]
+            stem = self._safe_relay_stem(cid, media_id)
+            for suffix in (".part", ".ready"):
+                try:
+                    Path(str(stem) + suffix).unlink(missing_ok=True)
+                except Exception:
+                    pass
+            self.db.set_media_relay_state(cid, media_id, "FAILED", "", err_msg)
+            await self.push_to_parents(
+                fid,
+                {"type": "MEDIA_FAILED", "child_id": cid, "media_id": media_id, "error": err_msg},
+            )
+            return 200, {"ok": True}, "application/json; charset=utf-8"
+
         return 404, {"error": "Child route not found"}, "application/json; charset=utf-8"
+
+    async def _handle_child_media_chunk(
+        self,
+        child: dict[str, Any],
+        media_id: str,
+        query: dict[str, list[str]],
+        body_bytes: bytes,
+    ) -> tuple[int, Any, str]:
+        cid = child["id"]
+        fid = child["family_id"]
+        self._cleanup_relay_cache()
+        item = self.db.get_child_media_item(cid, media_id)
+        if not item:
+            return 404, {"error": "Media item not indexed yet"}, "application/json; charset=utf-8"
+
+        offset = max(0, int(query.get("offset", ["0"])[0] or "0"))
+        total = max(0, int(query.get("total", [str(len(body_bytes))])[0] or "0"))
+        is_final = query.get("final", ["1"])[0] in ("1", "true", "True")
+
+        if total > MAX_MEDIA_FILE_BYTES or offset + len(body_bytes) > MAX_MEDIA_FILE_BYTES:
+            return 413, {"error": "Media file exceeds 200 MB relay cap"}, "application/json; charset=utf-8"
+
+        stem = self._safe_relay_stem(cid, media_id)
+        part_path = Path(str(stem) + ".part")
+        ready_path = Path(str(stem) + ".ready")
+
+        if offset == 0:
+            part_path.unlink(missing_ok=True)
+            ready_path.unlink(missing_ok=True)
+            self.db.set_media_relay_state(cid, media_id, "UPLOADING", str(part_path), "")
+
+        mode = "r+b" if part_path.exists() else "wb"
+        with part_path.open(mode) as fh:
+            fh.seek(offset)
+            fh.write(body_bytes)
+
+        if is_final:
+            part_path.replace(ready_path)
+            self.db.set_media_relay_state(cid, media_id, "READY", str(ready_path), "")
+            await self.push_to_parents(
+                fid,
+                {
+                    "type": "MEDIA_READY",
+                    "child_id": cid,
+                    "media_id": media_id,
+                    "size_bytes": ready_path.stat().st_size,
+                },
+            )
+            return 200, {"ok": True, "ready": True, "bytes": ready_path.stat().st_size}, "application/json; charset=utf-8"
+
+        return 200, {"ok": True, "ready": False, "received_until": offset + len(body_bytes)}, "application/json; charset=utf-8"
 
     def _render_status_html(self) -> str:
         fam_count = self.db.conn.execute("SELECT COUNT(*) FROM families").fetchone()[0]

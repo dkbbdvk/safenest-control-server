@@ -121,6 +121,7 @@ class SafeNestDB:
                 accessibility_active INTEGER NOT NULL DEFAULT 0,
                 usage_access_active INTEGER NOT NULL DEFAULT 0,
                 location_perm_active INTEGER NOT NULL DEFAULT 0,
+                media_perm_active INTEGER NOT NULL DEFAULT 0,
                 last_seen_at INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL
             );
@@ -140,6 +141,7 @@ class SafeNestDB:
                 block_adult_categories INTEGER NOT NULL DEFAULT 1,
                 uninstall_protection INTEGER NOT NULL DEFAULT 1,
                 force_lock_until INTEGER NOT NULL DEFAULT 0,
+                auto_media_sync INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL
             );
 
@@ -192,11 +194,38 @@ class SafeNestDB:
                 is_read INTEGER NOT NULL DEFAULT 0
             );
 
+            CREATE TABLE IF NOT EXISTS child_media (
+                child_id TEXT NOT NULL REFERENCES children(id) ON DELETE CASCADE,
+                media_id TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                date_taken_ms INTEGER NOT NULL DEFAULT 0,
+                thumb_b64 TEXT NOT NULL DEFAULT '',
+                relay_state TEXT NOT NULL DEFAULT 'INDEXED',
+                relay_path TEXT NOT NULL DEFAULT '',
+                relay_error TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (child_id, media_id)
+            );
+
             CREATE INDEX IF NOT EXISTS idx_locations_child_time ON locations(child_id, recorded_at DESC);
             CREATE INDEX IF NOT EXISTS idx_alerts_child_time ON alerts(child_id, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_commands_child_status ON commands(child_id, status, created_at ASC);
+            CREATE INDEX IF NOT EXISTS idx_child_media_time ON child_media(child_id, date_taken_ms DESC);
             """
         )
+        # Safe additive migrations for pre-existing DBs
+        for alter_sql in (
+            "ALTER TABLE children ADD COLUMN media_perm_active INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE policies ADD COLUMN auto_media_sync INTEGER NOT NULL DEFAULT 0",
+        ):
+            try:
+                self.conn.execute(alter_sql)
+            except sqlite3.OperationalError:
+                pass
         self.conn.commit()
 
     # ---------- Family & Auth ----------
@@ -527,6 +556,7 @@ class SafeNestDB:
             "accessibility_active",
             "usage_access_active",
             "location_perm_active",
+            "media_perm_active",
         ):
             sanitized[bool_col] = bool(sanitized.get(bool_col, 0))
         return sanitized
@@ -559,6 +589,7 @@ class SafeNestDB:
             "block_adult_categories": bool(row["block_adult_categories"]),
             "uninstall_protection": bool(row["uninstall_protection"]),
             "force_lock_until": row["force_lock_until"],
+            "auto_media_sync": bool(row["auto_media_sync"]),
             "updated_at": row["updated_at"],
         }
         if include_pin_verifier:
@@ -627,6 +658,7 @@ class SafeNestDB:
         block_adult = 1 if updates.get("block_adult_categories", existing["block_adult_categories"]) else 0
         uninstall_prot = 1 if updates.get("uninstall_protection", existing["uninstall_protection"]) else 0
         force_lock_until = int(updates.get("force_lock_until", existing["force_lock_until"]))
+        auto_media_sync = 1 if updates.get("auto_media_sync", existing["auto_media_sync"]) else 0
         ts = now_ms()
 
         with self.conn:
@@ -646,6 +678,7 @@ class SafeNestDB:
                     block_adult_categories = ?,
                     uninstall_protection = ?,
                     force_lock_until = ?,
+                    auto_media_sync = ?,
                     updated_at = ?
                 WHERE child_id = ?
                 """,
@@ -663,6 +696,7 @@ class SafeNestDB:
                     block_adult,
                     uninstall_prot,
                     force_lock_until,
+                    auto_media_sync,
                     ts,
                     child_id,
                 ),
@@ -687,6 +721,7 @@ class SafeNestDB:
                     accessibility_active = ?,
                     usage_access_active = ?,
                     location_perm_active = ?,
+                    media_perm_active = ?,
                     last_seen_at = ?
                 WHERE id = ?
                 """,
@@ -701,6 +736,7 @@ class SafeNestDB:
                     1 if data.get("accessibility_active") else 0,
                     1 if data.get("usage_access_active") else 0,
                     1 if data.get("location_perm_active") else 0,
+                    1 if data.get("media_perm_active") else 0,
                     ts,
                     child_id,
                 ),
@@ -963,3 +999,156 @@ class SafeNestDB:
     def mark_alerts_read(self, child_id: str) -> None:
         with self.conn:
             self.conn.execute("UPDATE alerts SET is_read = 1 WHERE child_id = ?", (child_id,))
+
+    # ---------- Media Vault Index & Relay ----------
+
+    def upsert_child_media(self, child_id: str, items: list[dict[str, Any]]) -> int:
+        ts = now_ms()
+        count = 0
+        with self.conn:
+            for item in items:
+                mid = str(item.get("media_id", "")).strip()
+                if not mid:
+                    continue
+                mtype = str(item.get("media_type", "photo")).strip().lower()
+                if mtype not in ("photo", "video"):
+                    mtype = "photo"
+                name = str(item.get("display_name", mid)).strip() or mid
+                mime = str(item.get("mime_type", "application/octet-stream")).strip()
+                size_bytes = max(0, int(item.get("size_bytes", 0) or 0))
+                duration_ms = max(0, int(item.get("duration_ms", 0) or 0))
+                date_taken_ms = max(0, int(item.get("date_taken_ms", 0) or 0))
+                thumb_b64 = str(item.get("thumb_b64", "") or "")
+                self.conn.execute(
+                    """
+                    INSERT INTO child_media (
+                        child_id, media_id, media_type, display_name, mime_type,
+                        size_bytes, duration_ms, date_taken_ms, thumb_b64,
+                        relay_state, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'INDEXED', ?)
+                    ON CONFLICT(child_id, media_id) DO UPDATE SET
+                        media_type = excluded.media_type,
+                        display_name = excluded.display_name,
+                        mime_type = excluded.mime_type,
+                        size_bytes = excluded.size_bytes,
+                        duration_ms = excluded.duration_ms,
+                        date_taken_ms = excluded.date_taken_ms,
+                        thumb_b64 = CASE WHEN length(excluded.thumb_b64) > 0 THEN excluded.thumb_b64 ELSE child_media.thumb_b64 END,
+                        updated_at = excluded.updated_at
+                    """,
+                    (child_id, mid, mtype, name, mime, size_bytes, duration_ms, date_taken_ms, thumb_b64, ts),
+                )
+                count += 1
+        return count
+
+    def list_child_media(
+        self,
+        child_id: str,
+        media_type: str | None = None,
+        limit: int = 120,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        where = "child_id = ?"
+        params: list[Any] = [child_id]
+        if media_type in ("photo", "video"):
+            where += " AND media_type = ?"
+            params.append(media_type)
+        rows = self.conn.execute(
+            f"""
+            SELECT media_id, media_type, display_name, mime_type, size_bytes, duration_ms,
+                   date_taken_ms, thumb_b64, relay_state, relay_error, updated_at
+            FROM child_media
+            WHERE {where}
+            ORDER BY date_taken_ms DESC, media_id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (*params, max(1, min(limit, 500)), max(0, offset)),
+        ).fetchall()
+        stats = self.conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN media_type = 'photo' THEN 1 ELSE 0 END) AS photos,
+                SUM(CASE WHEN media_type = 'video' THEN 1 ELSE 0 END) AS videos,
+                COALESCE(SUM(size_bytes), 0) AS total_bytes,
+                SUM(CASE WHEN relay_state = 'DELIVERED' THEN 1 ELSE 0 END) AS delivered
+            FROM child_media
+            WHERE child_id = ?
+            """,
+            (child_id,),
+        ).fetchone()
+        return {
+            "items": [dict(r) for r in rows],
+            "counts": {
+                "total": int(stats["total"] or 0) if stats else 0,
+                "photos": int(stats["photos"] or 0) if stats else 0,
+                "videos": int(stats["videos"] or 0) if stats else 0,
+                "total_bytes": int(stats["total_bytes"] or 0) if stats else 0,
+                "delivered": int(stats["delivered"] or 0) if stats else 0,
+            },
+        }
+
+    def get_child_media_item(self, child_id: str, media_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM child_media WHERE child_id = ? AND media_id = ?",
+            (child_id, media_id),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def request_child_media(self, child_id: str, media_ids: list[str]) -> tuple[list[str], list[str]]:
+        ts = now_ms()
+        need_upload: list[str] = []
+        already_ready: list[str] = []
+        with self.conn:
+            for raw_id in media_ids:
+                mid = str(raw_id).strip()
+                if not mid:
+                    continue
+                item = self.get_child_media_item(child_id, mid)
+                if not item:
+                    continue
+                if item["relay_state"] == "READY" and item["relay_path"] and os.path.exists(item["relay_path"]):
+                    already_ready.append(mid)
+                    continue
+                self.conn.execute(
+                    """
+                    UPDATE child_media
+                    SET relay_state = 'REQUESTED', relay_error = '', updated_at = ?
+                    WHERE child_id = ? AND media_id = ?
+                    """,
+                    (ts, child_id, mid),
+                )
+                need_upload.append(mid)
+        return need_upload, already_ready
+
+    def get_requested_media_ids(self, child_id: str, limit: int = 20) -> list[str]:
+        rows = self.conn.execute(
+            """
+            SELECT media_id FROM child_media
+            WHERE child_id = ? AND relay_state IN ('REQUESTED', 'UPLOADING')
+            ORDER BY updated_at ASC
+            LIMIT ?
+            """,
+            (child_id, limit),
+        ).fetchall()
+        return [r["media_id"] for r in rows]
+
+    def set_media_relay_state(
+        self,
+        child_id: str,
+        media_id: str,
+        state: str,
+        relay_path: str = "",
+        relay_error: str = "",
+    ) -> bool:
+        ts = now_ms()
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                UPDATE child_media
+                SET relay_state = ?, relay_path = ?, relay_error = ?, updated_at = ?
+                WHERE child_id = ? AND media_id = ?
+                """,
+                (state, relay_path, relay_error, ts, child_id, media_id),
+            )
+        return cur.rowcount > 0

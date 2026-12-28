@@ -465,6 +465,130 @@ class SafeNestServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertEqual(len(code_res["code"]), 6)
 
+    async def test_media_vault_chunked_transfer_and_cleanup(self) -> None:
+        status, fam = await self._http_async(
+            "POST",
+            "/api/family/create",
+            {"family_name": "Media Family", "pin": "1357"},
+        )
+        self.assertEqual(status, 201)
+        p_token = fam["parent_token"]
+        code = fam["pairing_code"]
+
+        status, pair = await self._http_async(
+            "POST",
+            "/api/child/pair",
+            {"pairing_code": code, "device_name": "Kid Cam", "model": "Oppo", "android_version": "16"},
+        )
+        self.assertEqual(status, 201)
+        c_token = pair["child_token"]
+        cid = pair["child_id"]
+
+        sample_bytes = os.urandom(350_000)
+        status, idx_res = await self._http_async(
+            "POST",
+            "/api/child/media/index",
+            {
+                "items": [
+                    {
+                        "media_id": "vid_901",
+                        "media_type": "video",
+                        "display_name": "clip.mp4",
+                        "mime_type": "video/mp4",
+                        "size_bytes": len(sample_bytes),
+                        "duration_ms": 12000,
+                        "date_taken_ms": 1798454000000,
+                        "thumb_b64": "AAAA",
+                    },
+                    {
+                        "media_id": "img_902",
+                        "media_type": "photo",
+                        "display_name": "selfie.jpg",
+                        "mime_type": "image/jpeg",
+                        "size_bytes": 12345,
+                        "duration_ms": 0,
+                        "date_taken_ms": 1798454100000,
+                        "thumb_b64": "BBBB",
+                    },
+                ]
+            },
+            token=c_token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(idx_res["count"], 2)
+
+        status, mlist = await self._http_async(
+            "GET", f"/api/parent/child/{cid}/media?type=all", token=p_token
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(mlist["counts"]["total"], 2)
+        self.assertEqual(mlist["counts"]["photos"], 1)
+        self.assertEqual(mlist["counts"]["videos"], 1)
+
+        status, req_res = await self._http_async(
+            "POST",
+            f"/api/parent/child/{cid}/media/request",
+            {"media_ids": ["vid_901"]},
+            token=p_token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(req_res["queued_upload"], ["vid_901"])
+
+        # Before upload finishes, download returns 202 pending
+        status, pend_res = await self._http_async(
+            "GET", f"/api/parent/child/{cid}/media/vid_901/download", token=p_token
+        )
+        self.assertEqual(status, 202)
+        self.assertTrue(pend_res["pending"])
+
+        # Upload in 2 binary chunks
+        def _send_raw(path: str, payload: bytes, token: str) -> tuple[int, dict]:
+            req = urllib.request.Request(f"{self.base_url}{path}", data=payload, method="POST")
+            req.add_header("Authorization", f"Bearer {token}")
+            req.add_header("Content-Type", "application/octet-stream")
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+
+        half = len(sample_bytes) // 2
+        st1, r1 = await asyncio.to_thread(
+            _send_raw,
+            f"/api/child/media/vid_901/chunk?offset=0&total={len(sample_bytes)}&final=0",
+            sample_bytes[:half],
+            c_token,
+        )
+        self.assertEqual(st1, 200)
+        self.assertFalse(r1["ready"])
+
+        st2, r2 = await asyncio.to_thread(
+            _send_raw,
+            f"/api/child/media/vid_901/chunk?offset={half}&total={len(sample_bytes)}&final=1",
+            sample_bytes[half:],
+            c_token,
+        )
+        self.assertEqual(st2, 200)
+        self.assertTrue(r2["ready"])
+
+        # Stream download and compare exact bytes
+        def _download_raw(path: str, token: str) -> tuple[int, bytes]:
+            req = urllib.request.Request(f"{self.base_url}{path}", method="GET")
+            req.add_header("Authorization", f"Bearer {token}")
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.read()
+
+        dst, downloaded = await asyncio.to_thread(
+            _download_raw, f"/api/parent/child/{cid}/media/vid_901/download", p_token
+        )
+        self.assertEqual(dst, 200)
+        self.assertEqual(downloaded, sample_bytes)
+
+        # Parent ACK immediately deletes temporary relay file on server
+        status, ack_res = await self._http_async(
+            "POST", f"/api/parent/child/{cid}/media/vid_901/ack", {}, token=p_token
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(ack_res["ok"])
+        self.assertEqual(list(self.server.relay_dir.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

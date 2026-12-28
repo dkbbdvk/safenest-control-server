@@ -3,6 +3,7 @@ __pycache__/
 *.db
 *.db-wal
 *.db-shm
+media_relay/
 server.log
 server.pid
 .env
